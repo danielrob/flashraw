@@ -9,10 +9,11 @@
 //! Every function returns `Ok(true)` only when the rows in `frame` are exactly those of the
 //! sequential decoder ([`crate::ljpeg::decode_rows`]); `Ok(false)` sends the caller to it.
 
+use crate::ljpeg::lanes::{self, Lane, MAX_SAMPLE_BITS};
 use crate::ljpeg::{self, LjpegHeader};
-use crate::par_entropy::{self, EndCheck, SymbolStream, Values};
+use crate::par_entropy::{self, COARSE, EndCheck, LANES, SymbolStream, Values};
 use flashraw_core::bits::{BitPumpMsb, BitRead};
-use flashraw_core::huffman::HuffTable;
+use flashraw_core::huffman::{DiffLengths, HuffTable};
 use flashraw_core::{Error, Result, par};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,6 +27,8 @@ pub(crate) const LJPEG_PARALLEL_MIN_SAMPLES: usize = 1 << 20;
 const END_SLACK_BITS: u64 = 16;
 /// The longest symbol: a 16-bit code followed by 16 difference bits.
 const MAX_SYMBOL_BITS: u64 = 32;
+/// Smallest chunk of a walk that shares its core with others, in bytes.
+const MIN_LANE_BYTES: usize = 64 << 10;
 /// Rounds (one symbol per MCU position each) decoded between checks in the batch decoder.
 const MAX_ROUNDS: usize = 16;
 
@@ -73,8 +76,11 @@ pub(crate) fn decode_frame_chunked(
         return Ok(false);
     }
     let bytes = unstuffed.segment(0);
-    let Some(chunk) = chunk_bytes.or_else(|| par_entropy::default_chunk(bytes.len())) else { return Ok(false) };
     let stream = Scan::new(hdr, bytes);
+    let smaller = |chunk: usize| if stream.lengths.is_some() { (chunk / LANES).max(MIN_LANE_BYTES) } else { chunk };
+    let Some(chunk) = chunk_bytes.or_else(|| par_entropy::default_chunk(bytes.len()).map(smaller)) else {
+        return Ok(false);
+    };
     let Some(diffs) = par_entropy::decode(&stream, total, chunk) else { return Ok(false) };
     rebuild(hdr, &diffs, height, &mut frame[..total])
 }
@@ -147,6 +153,8 @@ struct Scan<'a> {
     period: usize,
     /// Per MCU position, the first position whose table has the same definition.
     slots: [usize; 6],
+    /// When all positions share a table that can be read several walks at a time.
+    lengths: Option<Box<DiffLengths>>,
 }
 
 impl<'a> Scan<'a> {
@@ -155,7 +163,8 @@ impl<'a> Scan<'a> {
         let id = |i: usize| hdr.table_ids.get(i).copied().unwrap_or(i as u8);
         let period = (1..=clrs).find(|&p| clrs % p == 0 && (0..clrs).all(|i| id(i) == id(i % p))).unwrap_or(clrs);
         let slots = std::array::from_fn(|c| (0..clrs.min(6)).find(|&i| id(i) == id(c)).unwrap_or(c));
-        Scan { hdr, data, clrs, period, slots }
+        let lengths = if period == 1 { lanes::shared_lengths(&hdr.tables) } else { None };
+        Scan { hdr, data, clrs, period, slots, lengths }
     }
 
     fn table(&self, phase: usize) -> &HuffTable {
@@ -261,6 +270,22 @@ impl SymbolStream for Scan<'_> {
     #[inline(always)]
     fn decode(&self, p: &mut BitPumpMsb<'_>, phase: usize, out: &mut [u16]) -> bool {
         self.symbol(p, phase, out)
+    }
+
+    fn block_bits(&self) -> Option<u64> {
+        self.lengths.is_some().then_some((COARSE * MAX_SAMPLE_BITS) as u64)
+    }
+
+    fn blocks<'p>(&'p self, pumps: &mut [BitPumpMsb<'p>; LANES], out: [&mut [u16; COARSE]; LANES]) -> u32 {
+        let Some(lengths) = &self.lengths else { return (1 << LANES) - 1 };
+        let mut lanes = pumps.each_ref().map(|pump| Lane::at(self.data, pump.bit_position()));
+        let bad = lanes::differences([self.data; LANES], [lengths; LANES], &mut lanes, out.map(|out| &mut out[..]));
+        for (k, (pump, lane)) in pumps.iter_mut().zip(&lanes).enumerate() {
+            if bad >> k & 1 == 0 {
+                *pump = BitPumpMsb::at_bit(self.data, lane.position());
+            }
+        }
+        bad
     }
 
     fn bulk(&self, p: &mut BitPumpMsb<'_>, phase: usize, limit: u64, max: usize, out: &mut [u16]) -> (usize, bool) {

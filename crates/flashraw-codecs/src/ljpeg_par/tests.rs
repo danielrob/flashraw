@@ -329,3 +329,20 @@ fn sampled_frames_rebuild_like_the_row_decoder() {
         }
     }
 }
+
+/// Data that holds no code anywhere stops every walk at once, again and again. It must still come to an end.
+#[test]
+fn a_scan_without_codes_ends() {
+    let (width, height) = (512, 512);
+    let mut data = crate::ljpeg::lanes::tests::sony(width, height, &vec![100; width * height * 4]);
+    let hdr = LjpegHeader::parse(&data, Default::default()).unwrap();
+    data.truncate(hdr.scan_offset);
+    data.extend([0xFF, 0].repeat(1 << 20));
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut frame = vec![0; width * height * 4];
+        let _ = done.send(decode_frame_chunked(&data, &hdr, height, &mut frame, Some(128 << 10)).unwrap());
+    });
+    let taken = ended.recv_timeout(std::time::Duration::from_secs(20)).expect("the decode hangs");
+    assert!(!taken);
+}

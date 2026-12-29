@@ -78,8 +78,11 @@ pub(crate) trait SymbolStream: Sync {
     }
     /// Decode the next [`COARSE`] symbols of [`LANES`] walks side by side: each symbol waits for the
     /// one before it, so one core has room for several walks. Only for streams of one table and one
-    /// value a symbol without invalid codes, with `block_bits` and 8 bytes more left in the data.
-    fn blocks(&self, _pumps: &mut [Self::Pump<'_>; LANES], _out: [&mut [u16; COARSE]; LANES]) {}
+    /// value a symbol, with `block_bits` and 16 bytes more left in the data. Says, a bit for each, which
+    /// walks met an invalid code: those are left where they were.
+    fn blocks<'p>(&'p self, _pumps: &mut [Self::Pump<'p>; LANES], _out: [&mut [u16; COARSE]; LANES]) -> u32 {
+        (1 << LANES) - 1
+    }
 }
 
 /// [`SymbolStream::bulk`] one symbol at a time.
@@ -308,14 +311,15 @@ impl<'s, S: SymbolStream> Primary<'s, S> {
     }
 }
 
-/// Follow [`LANES`] walks side by side for as long as all of them have whole blocks before them.
+/// Follow [`LANES`] walks side by side for as long as all of them have whole blocks of valid codes before
+/// them. Says whether an invalid one was why it stopped.
 fn side_by_side<'s, S: SymbolStream>(
     s: &'s S,
     walks: [Primary<'s, S>; LANES],
     block_bits: u64,
-) -> [Primary<'s, S>; LANES] {
+) -> ([Primary<'s, S>; LANES], bool) {
     // Past here a block could run out of its chunk, or read past the data.
-    let last = s.total_bits().saturating_sub(block_bits + 128);
+    let last = s.total_bits().saturating_sub(block_bits + 256);
     let stops: [u64; LANES] = std::array::from_fn(|lane| walks[lane].limit.saturating_sub(block_bits).min(last));
     let caps: [usize; LANES] = std::array::from_fn(|lane| walks[lane].cap);
     let mut pumps = Vec::with_capacity(LANES);
@@ -328,7 +332,8 @@ fn side_by_side<'s, S: SymbolStream>(
         Ok(pumps) => pumps,
         Err(_) => unreachable!("one pump a lane"),
     };
-    loop {
+    let mut bad = 0;
+    while bad == 0 {
         let ready = (0..LANES).all(|lane| {
             let count = rest[lane].6;
             S::position(&pumps[lane]) < stops[lane]
@@ -348,13 +353,21 @@ fn side_by_side<'s, S: SymbolStream>(
             vals.resize(at + COARSE, 0);
             vals[at..].first_chunk_mut::<COARSE>().expect("just made room")
         });
-        s.blocks(&mut pumps, out);
+        bad = s.blocks(&mut pumps, out);
+        for (lane, (_, _, vals, _, coarse, _, count)) in rest.iter_mut().enumerate() {
+            if bad >> lane & 1 != 0 {
+                coarse.pop();
+                *count -= COARSE;
+                vals.truncate(*count);
+            }
+        }
     }
     let mut pumps = pumps.into_iter();
-    rest.map(|(limit, cap, vals, fine, coarse, bad, count)| {
+    let walks = rest.map(|(limit, cap, vals, fine, coarse, bad, count)| {
         let pump = pumps.next().expect("one pump a lane");
         Primary { pump, limit, cap, vals, fine, coarse, bad, count }
-    })
+    });
+    (walks, bad != 0)
 }
 
 /// Decode from `start` with the first symbol in phase `class`, stopping at the first position
@@ -453,7 +466,7 @@ pub(crate) fn decode_to<S: SymbolStream>(s: &S, symbols: usize, chunk: usize) ->
 
     // A cancelled decode returns `None` like any other fallback; the sequential decode that
     // follows notices the cancel at once.
-    let block_bits = if width == 1 && cycle == 1 { s.block_bits() } else { None };
+    let block_bits = if width == 1 && period == 1 { s.block_bits() } else { None };
     let together = if block_bits.is_some() { LANES } else { 1 };
     let begin = |k: usize| {
         let start = k as u64 * step;
@@ -468,7 +481,19 @@ pub(crate) fn decode_to<S: SymbolStream>(s: &S, symbols: usize, chunk: usize) ->
         if let Some(block_bits) = block_bits {
             group.iter_mut().for_each(|walk| walk.go_on(s, FINE));
             group = match <[Primary<'_, S>; LANES]>::try_from(group) {
-                Ok(four) => side_by_side(s, four, block_bits).into(),
+                Ok(mut four) => loop {
+                    let stopped;
+                    (four, stopped) = side_by_side(s, four, block_bits);
+                    if !stopped {
+                        break four.into();
+                    }
+                    // The walks that met one step over it, to where the others already are.
+                    let blocks = |walk: &Primary<'_, S>| walk.count.saturating_sub(FINE).div_ceil(COARSE);
+                    let least = four.iter().map(blocks).min().unwrap_or(0);
+                    // When all of them met one, there is nobody ahead to catch up with.
+                    let most = four.iter().map(blocks).max().unwrap_or(0).max(least + 1);
+                    four.iter_mut().for_each(|walk| walk.go_on(s, FINE + most * COARSE));
+                },
                 Err(fewer) => fewer,
             };
         }

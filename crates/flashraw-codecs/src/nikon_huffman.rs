@@ -479,7 +479,7 @@ impl SymbolStream for DiffStream<'_> {
         self.fast.complete.then_some(COARSE as u64 * u64::from(self.fast.max_bits))
     }
     #[inline]
-    fn blocks(&self, pumps: &mut [u64; LANES], mut out: [&mut [u16; COARSE]; LANES]) {
+    fn blocks(&self, pumps: &mut [u64; LANES], mut out: [&mut [u16; COARSE]; LANES]) -> u32 {
         let mut at = *pumps;
         for group in 0..COARSE / GROUP {
             for (pos, out) in at.iter_mut().zip(&mut out) {
@@ -506,6 +506,7 @@ impl SymbolStream for DiffStream<'_> {
             }
         }
         *pumps = at;
+        0
     }
 }
 
