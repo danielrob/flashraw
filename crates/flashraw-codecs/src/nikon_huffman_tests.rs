@@ -601,3 +601,44 @@ fn unpadded_trees_build_the_same_tables_as_the_padded_ones() {
     }
     assert!(nikon_table(6).is_err());
 }
+
+/// Lossy streams change to a table of even length part way down. All cores must read what one does,
+/// with and without the rare long samples, wherever the change falls and wherever the data ends.
+#[test]
+fn even_second_table_on_all_cores() {
+    let mut r = Rng(0x5eed_1e55);
+    let (width, rows) = (6002, 700);
+    for tree in [0usize, 3] {
+        let sources = [tree, tree + 1].map(|t| {
+            let mut source = NIKON_TREES[t].to_vec();
+            source.resize(16 + source[..16].iter().map(|&c| usize::from(c)).sum::<usize>(), 0);
+            codes(&source)
+        });
+        let even = nikon_table(tree + 1).unwrap();
+        assert_eq!(EvenTable::new(&even).unwrap().length, if tree == 0 { 8 } else { 10 });
+        assert!(EvenTable::new(&nikon_table(tree).unwrap()).is_none());
+        for (split, one_in) in [(1, 0), (2, 5000), (143, 300), (350, 7), (699, 40), (700, 0), (900, 0)] {
+            let mut to = BitWriter { out: vec![], acc: 0, n: 0 };
+            for at in 0..width * rows {
+                let table = &sources[usize::from(at / width >= split)];
+                let long = one_in > 0 && r.below(one_in) == 0;
+                let pick = if long { table.len() as u64 - 1 - r.below(2) } else { r.below(table.len() as u64 - 3) };
+                let (symbol, code, length) = table[pick as usize];
+                to.put(code, length);
+                let kept = (u32::from(symbol) & 15).saturating_sub(u32::from(symbol) >> 4);
+                if kept > 0 {
+                    to.put(r.below(1 << kept) as u32, kept);
+                }
+            }
+            let data = to.finish();
+            let meta = nikon_meta(tree, split, skewed_curve(), [[500, 600], [700, 800]]);
+            for end in [data.len(), data.len() - 1, data.len() - 9, data.len() * 3 / 4, data.len() / 50] {
+                let (mut one, mut all) = (vec![1u16; width * rows], vec![2u16; width * rows]);
+                let a = decode_nikon_rows(&data[..end], &meta, width, rows, &mut one, width, false, 0).unwrap();
+                let b = decode_nikon_rows(&data[..end], &meta, width, rows, &mut all, width, true, 0).unwrap();
+                assert_eq!(a, b, "tree {tree} split {split} long 1 in {one_in} end {end}");
+                assert!(one == all, "tree {tree} split {split} long 1 in {one_in} end {end}");
+            }
+        }
+    }
+}
