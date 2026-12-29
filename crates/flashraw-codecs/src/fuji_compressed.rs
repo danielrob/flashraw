@@ -186,7 +186,11 @@ impl<'a> FujiCompressed<'a> {
         )
         .ok_or_else(bad)?;
         let failed = std::sync::atomic::AtomicBool::new(false);
-        par::for_each_index(hd.blocks as usize, parallel, |b| {
+        // Dispatch heaviest stripes first so faster cores pick up full-width stripes before
+        // the narrower trailing block.
+        let mut order: Vec<usize> = (0..hd.blocks as usize).collect();
+        order.sort_by(|&a, &b| self.spans[b].1.cmp(&self.spans[a].1));
+        par::for_each_item(order, parallel, |b| {
             let Some(mut tile) = grid.claim(b as u32, 0) else { return };
             let (off, len) = self.spans[b];
             let job = Stripe { hdr: hd, data: &self.data[off..off + len], q: self.qbase.get(b).copied() };
@@ -211,6 +215,7 @@ const fn line_width(xtrans: bool) -> usize {
 const SLOTS_R: usize = 5;
 const SLOTS_G: usize = 8;
 const SLOTS_B: usize = 5;
+const TOTAL_SLOTS: usize = SLOTS_R + SLOTS_G + SLOTS_B;
 
 /// Where each sample of a 6 x 768 band of the image lives in the arena.
 struct GatherMap {
@@ -218,7 +223,6 @@ struct GatherMap {
     /// For image row `r` of a line and column phase `c` (column mod 6): the arena index of the sample
     /// at column `c`; columns `c + 6g` follow at steps of `step * g`.
     phase: [[usize; 6]; 6],
-    step: usize,
 }
 
 impl GatherMap {
@@ -244,7 +248,7 @@ impl GatherMap {
                 *ph = usize::from(at[r * STRIPE_W as usize + c]);
             }
         }
-        GatherMap { at, phase, step: if xtrans { 4 } else { 3 } }
+        GatherMap { at, phase }
     }
 }
 
@@ -287,7 +291,7 @@ impl<'a> Bits<'a> {
     #[cold]
     #[inline(never)]
     fn refilled_tail(mut self) -> Self {
-        while self.have <= 56 {
+        while self.have < 56 {
             let b = self.data.get(self.pos).copied().unwrap_or(0);
             self.pos += 1;
             self.cache |= u64::from(b) << (56 - self.have);
@@ -336,50 +340,158 @@ impl<'a> Bits<'a> {
         }
     }
 
-    /// One coded residual: unary prefix, then `k` low bits or, after a prefix of at least `zmax`
-    /// zeros, a raw field of `rb` bits plus one.
+    /// Decode one residual immediately after `refill()` (`have >= 56`): because `k <= 15` and
+    /// `zfast <= 41`, `lz < zfast` implies `used = lz + k + 1 <= 56 <= have`, so only one
+    /// comparison is needed.
     #[inline(always)]
-    fn code(&mut self, k: u32, zfast: u32, zmax: u32, rb: u32) -> u32 {
-        // Always topped up to 56+ bits, so any prefix below FAST_ZEROS plus up to 15 more bits is present.
-        self.refill();
+    fn code_fresh(&mut self, k: u32, k1: u32, zfast: u32, t: &LineTables, m: usize) -> u32 {
         let lz = self.cache.leading_zeros();
         if lz < zfast {
-            let used = lz + 1 + k;
-            let low = (self.cache << (lz + 1) >> 1 >> (63 - k)) as u32;
+            let used = lz + k1;
+            let top = (self.cache >> (64 - used)) as u32;
             self.cache <<= used;
             self.have -= used;
-            (lz << k) | low
+            lz.wrapping_sub(1).wrapping_shl(k).wrapping_add(top)
         } else {
-            let (next, v) = self.code_slow(k, zmax, rb);
+            let (next, v) = self.code_refill_or_slow(k, t, m);
             *self = next;
             v
         }
     }
 
+    /// Decode a subsequent residual from the already-refilled `cache` register.
+    #[inline(always)]
+    fn code_buffered(&mut self, k: u32, k1: u32, zfast: u32, t: &LineTables, m: usize) -> u32 {
+        let lz = self.cache.leading_zeros();
+        let used = lz + k1;
+        if lz < zfast && used <= self.have {
+            let top = (self.cache >> (64 - used)) as u32;
+            self.cache <<= used;
+            self.have -= used;
+            lz.wrapping_sub(1).wrapping_shl(k).wrapping_add(top)
+        } else {
+            let (next, v) = self.code_refill_or_slow(k, t, m);
+            *self = next;
+            v
+        }
+    }
+
+    /// One coded residual: unary prefix, then `k` low bits or, after a prefix of at least `zmax`
+    /// zeros, a raw field of `rb` bits plus one.
+    #[cfg(test)]
+    fn code(&mut self, k: u32, zfast: u32, zmax: u32, rb: u32) -> u32 {
+        self.refill();
+        let lz = self.cache.leading_zeros();
+        let used = lz + k + 1;
+        if lz < zfast && used <= self.have {
+            let top = (self.cache >> (64 - used)) as u32;
+            self.cache <<= used;
+            self.have -= used;
+            lz.wrapping_sub(1).wrapping_shl(k).wrapping_add(top)
+        } else {
+            let z = self.zeros();
+            if z < zmax { (z << k) | self.take(k) } else { self.take(rb) + 1 }
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    fn code_slow(mut self, k: u32, zmax: u32, rb: u32) -> (Self, u32) {
+    fn code_refill_or_slow(mut self, k: u32, t: &LineTables, m: usize) -> (Self, u32) {
+        let qt = if m == 3 { &t.main_q } else { &t.flat_q[m] };
+        // Always topped up to 56+ bits, so any prefix below FAST_ZEROS plus up to 15 more bits is present.
+        self.refill();
+        let lz = self.cache.leading_zeros();
+        if lz < qt.zfast {
+            let used = lz + k + 1;
+            let top = (self.cache >> (64 - used)) as u32;
+            self.cache <<= used;
+            self.have -= used;
+            return (self, lz.wrapping_sub(1).wrapping_shl(k).wrapping_add(top));
+        }
         let z = self.zeros();
-        let v = if z < zmax { (z << k) | self.take(k) } else { self.take(rb) + 1 };
+        let v = if z < qt.zmax { (z << k) | self.take(k) } else { self.take(qt.rb) + 1 };
         (self, v)
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Quantisation tables and statistics
+// Quantisation parameters and statistics
 
 /// Level thresholds and escape geometry for one quantisation base.
 /// Longest unary prefix handled without checking the number of buffered bits (40 + 1 + 15 = 56).
 const FAST_ZEROS: u32 = 41;
 
-/// Size of a level table; the index is masked to it.
-const LEVELS: usize = 8192;
+const LOSSLESS_A3: i32 = 276;
+const LOSSLESS_LEV1: [i8; 553] = {
+    let mut t = [0i8; 553];
+    let mut i = 0;
+    while i < 553 {
+        let d = i as i32 - LOSSLESS_A3;
+        let pos = (d > 0) as i32 + (d >= 18) as i32 + (d >= 67) as i32 + (d >= 276) as i32;
+        let neg = (d < 0) as i32 + (d <= -18) as i32 + (d <= -67) as i32 + (d <= -276) as i32;
+        t[i] = (pos - neg) as i8;
+        i += 1;
+    }
+    t
+};
+const LOSSLESS_LEV9: [i8; 553] = {
+    let mut t = [0i8; 553];
+    let mut i = 0;
+    while i < 553 {
+        t[i] = LOSSLESS_LEV1[i] * 9;
+        i += 1;
+    }
+    t
+};
 
+/// Precomputed static 1-byte-stride lookup tables for lossy `q ∈ 0..=15` (`a3 <= 381`),
+/// eliminating all per-line table construction and 8 KB heap allocations.
+const STATIC_LOSSY_MAX_Q: usize = 15;
+const STATIC_LOSSY_LEN: usize = 1024;
+const STATIC_LOSSY_LEV1: [[i8; STATIC_LOSSY_LEN]; STATIC_LOSSY_MAX_Q + 1] = {
+    let mut all = [[0i8; STATIC_LOSSY_LEN]; STATIC_LOSSY_MAX_Q + 1];
+    let mut q = 0usize;
+    while q <= STATIC_LOSSY_MAX_Q {
+        let qi = q as i32;
+        let (a0, a1, a2, a3) = (qi, 3 * qi + 18, 5 * qi + 67, 7 * qi + 276);
+        let mut d = -a3;
+        while d <= a3 {
+            let pos = (d > a0) as i32 + (d >= a1) as i32 + (d >= a2) as i32 + (d >= a3) as i32;
+            let neg = (d < -a0) as i32 + (d <= -a1) as i32 + (d <= -a2) as i32 + (d <= -a3) as i32;
+            all[q][(d + a3) as usize] = (pos - neg) as i8;
+            d += 1;
+        }
+        q += 1;
+    }
+    all
+};
+const STATIC_LOSSY_LEV9: [[i8; STATIC_LOSSY_LEN]; STATIC_LOSSY_MAX_Q + 1] = {
+    let mut all = [[0i8; STATIC_LOSSY_LEN]; STATIC_LOSSY_MAX_Q + 1];
+    let mut q = 0usize;
+    while q <= STATIC_LOSSY_MAX_Q {
+        let mut i = 0;
+        while i < STATIC_LOSSY_LEN {
+            all[q][i] = STATIC_LOSSY_LEV1[q][i] * 9;
+            i += 1;
+        }
+        q += 1;
+    }
+    all
+};
+
+#[inline(always)]
+fn lossless_grad(v1: i32, v2: i32) -> i32 {
+    let i1 = (v1.clamp(-LOSSLESS_A3, LOSSLESS_A3) + LOSSLESS_A3) as usize;
+    let i2 = (v2.clamp(-LOSSLESS_A3, LOSSLESS_A3) + LOSSLESS_A3) as usize;
+    i32::from(LOSSLESS_LEV9[i1]) + i32::from(LOSSLESS_LEV1[i2])
+}
+
+#[derive(Clone, Copy)]
 struct Quant {
-    /// Level of a difference `d` clamped to `[-a3, a3]`, stored at `d + a3`.
-    level: Box<[i8; LEVELS]>,
+    a0: i32,
+    a1: i32,
+    a2: i32,
     a3: i32,
-    /// Base `q`, its step `2q + 1`, `V * step`, and the legal range edges `-q` and `q + M`.
     q: i32,
     step: i32,
     wrap: i32,
@@ -395,150 +507,180 @@ struct Quant {
 }
 
 impl Quant {
-    fn new(q: u32, bits: u32) -> Self {
+    const fn new(q: u32, bits: u32) -> Self {
         let m = (1i32 << bits) - 1;
         let q = q as i32;
         let (a0, a1, a2, a3) = (q, 3 * q + 18, 5 * q + 67, 7 * q + 276);
-        let mut level = Box::new([0i8; LEVELS]);
-        for d in -a3..=a3 {
-            let pos = (d > a0) as i32 + (d >= a1) as i32 + (d >= a2) as i32 + (d >= a3) as i32;
-            let neg = (d < -a0) as i32 + (d <= -a1) as i32 + (d <= -a2) as i32 + (d <= -a3) as i32;
-            level[(d + a3) as usize] = (pos - neg) as i8;
-        }
         let step = 2 * q + 1;
         let v = (m + 2 * q) / step + 1;
         let rb = if v <= 1 { 0 } else { 32 - (v as u32 - 1).leading_zeros() };
-        Quant {
-            level,
-            a3,
-            q,
-            step,
-            wrap: v * step,
-            lo: -q,
-            hi: q + m,
-            rb,
-            zmax: 4 * bits - rb - 1,
-            zfast: (4 * bits - rb - 1).min(FAST_ZEROS),
-            d0: ((v as u32 + 32) >> 6).max(2),
-        }
+        let zmax = 4 * bits - rb - 1;
+        let zfast = if zmax < FAST_ZEROS { zmax } else { FAST_ZEROS };
+        let d0_raw = (v as u32 + 32) >> 6;
+        let d0 = if d0_raw > 2 { d0_raw } else { 2 };
+        Quant { a0, a1, a2, a3, q, step, wrap: v * step, lo: -q, hi: q + m, rb, zmax, zfast, d0 }
     }
 
     #[inline(always)]
     fn lev(&self, d: i32) -> i32 {
-        i32::from(self.level[(d.clamp(-self.a3, self.a3) + self.a3) as usize & (LEVELS - 1)])
+        let ad = d.abs();
+        let mag =
+            i32::from(ad > self.a0) + i32::from(ad >= self.a1) + i32::from(ad >= self.a2) + i32::from(ad >= self.a3);
+        let s = d >> 31;
+        (mag ^ s) - s
     }
 }
 
-/// Adaptive Rice statistic: running sum of magnitudes over `n` samples, with the parameter cached.
-#[derive(Clone, Copy)]
-struct Stat {
-    sum: u32,
-    n: u16,
-    k: u16,
-}
-
-/// Per window length `n` (1..=64): `ceil(2^32 / n)`, so that dividing by `n` is a multiplication, and
-/// the largest numerator worth dividing, `32767 * n + n - 1` (anything above gives a quotient of
-/// 2^15 or more, which is the Rice cap).
-const WINDOW: [(u64, u32); 65] = {
-    let mut t = [(0u64, 0u32); 65];
-    let mut n = 1;
-    while n <= 64 {
-        t[n] = ((1u64 << 32).div_ceil(n as u64), 32767 * n as u32 + n as u32 - 1);
-        n += 1;
-    }
-    t
-};
-
-/// Rice parameter of a window: the smallest `k` with `(n << k) >= max(sum, 1)`, capped at 15.
-///
-/// That `k` is the bit length of `(sum - 1) / n` (rounded down), and the reciprocal product is
-/// exact for numerators below 2^26.
+/// Rice parameter of a window: the smallest `k` (0..=15) with `(n << k) >= max(sum, 1)`.
 #[inline(always)]
 fn rice_param(sum: u32, n: u32) -> u32 {
-    let (recip, cap) = WINDOW[n as usize];
-    let x = (sum - u32::from(sum != 0)).min(cap);
-    let q = (u64::from(x) * recip) >> 32;
-    32 - (q as u32).leading_zeros()
+    let diff = n.leading_zeros().saturating_sub(sum.leading_zeros());
+    let k = diff + u32::from((n << diff) < sum);
+    k.min(15)
 }
 
-impl Stat {
-    fn fresh(d0: u32) -> Self {
-        Stat { sum: d0, n: 1, k: rice_param(d0, 1) as u16 }
-    }
-
-    /// Account for a residual of magnitude `mag`.
-    #[inline(always)]
-    fn add(&mut self, mag: u32) {
-        let mut sum = self.sum.wrapping_add(mag);
-        let mut n = u32::from(self.n);
-        if n == 64 {
-            // The window is full: halve it.
-            sum >>= 1;
-            n = 32;
-        }
-        n += 1;
-        self.sum = sum;
-        self.n = n as u16;
-        self.k = rice_param(sum, n) as u16;
-    }
+#[cold]
+#[inline(never)]
+fn rice_param_cold(sum: u32, n: u32) -> u32 {
+    rice_param(sum, n)
 }
 
 /// Statistics of one (parity, pass set) group: 41 main contexts then 3 x 5 flat-area contexts.
 const MAIN_CTX: usize = 41;
-const FLAT_BASE: [usize; 4] = [41, 46, 51, 0];
-const FLAT_CAP: [u32; 4] = [4, 4, 4, 40];
-const FLAT_W: [i32; 4] = [3, 3, 3, 9];
-type Group = [Stat; MAIN_CTX + 15];
+const GROUP_LEN: usize = 64;
 
-/// Tables in force for a line: flat-area tables 0..=2 and the main table (index 3).
-struct Tables<'t> {
-    sel: [&'t Quant; 4],
-    /// Activity ceilings below which flat table m is used (`-1` when the main base is too small).
-    ceil: [i32; 3],
+/// Adaptive Rice statistic in 8 bytes (one base pointer per `Group`, zero bit-packing).
+/// Stores `k1 = k + 1` in the unused padding byte so `used = lz + k1` finishes in 1 cycle
+/// after `clz`, keeping `cache <<= used` to a 3-cycle loop-carried chain.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Stat {
+    sum: u32,
+    n: u8,
+    k: u8,
+    k1: u8,
+    _pad: u8,
+}
+
+impl Stat {
+    #[inline(always)]
+    fn fresh(d0: u32) -> Self {
+        let k = rice_param(d0, 1) as u8;
+        Stat { sum: d0, n: 1, k, k1: k + 1, _pad: 0 }
+    }
+}
+
+type Group = [Stat; GROUP_LEN];
+
+/// Tables in force for a line: the main table and the three of flat areas.
+struct LineTables<'t> {
+    main_q: Quant,
+    flat_q: [Quant; 3],
+    zfast_min: u32,
+    /// Activity up to which a flat-area table is used (`-1` when the main base is too small).
+    flat_max: i32,
     maxv: i32,
+    lev1: &'t [i8; STATIC_LOSSY_LEN],
+    lev9: &'t [i8; STATIC_LOSSY_LEN],
+}
+
+impl LineTables<'_> {
+    #[inline(always)]
+    fn main_grad<const USE_TAB: bool>(&self, v1: i32, v2: i32) -> i32 {
+        if USE_TAB {
+            let a3 = self.main_q.a3;
+            let i1 = (v1.max(-a3).min(a3) + a3) as usize & (STATIC_LOSSY_LEN - 1);
+            let i2 = (v2.max(-a3).min(a3) + a3) as usize & (STATIC_LOSSY_LEN - 1);
+            i32::from(self.lev9[i1]) + i32::from(self.lev1[i2])
+        } else {
+            9 * self.main_q.lev(v1) + self.main_q.lev(v2)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Sample coding
 
+#[inline(always)]
+fn decode_and_update<const FRESH: bool>(br: &mut Bits, grp: &mut Group, idx: usize, t: &LineTables, m: usize) -> u32 {
+    let st = &mut grp[idx & 63];
+    let k = u32::from(st.k);
+    let k1 = u32::from(st.k1);
+    let old_sum = st.sum;
+    let old_n = u32::from(st.n);
+    let halve = u32::from(old_n == 64);
+    let n = (old_n >> halve) + 1;
+    let hi = n << k;
+    let lo = hi >> 1;
+    let k_up = (k + 1).min(15);
+    let k_dn = k.saturating_sub(1);
+    st.n = n as u8;
+
+    let code = if FRESH { br.code_fresh(k, k1, t.zfast_min, t, m) } else { br.code_buffered(k, k1, t.zfast_min, t, m) };
+
+    let sum = old_sum.wrapping_add((code + 1) >> 1) >> halve;
+    let new_k = if sum <= (hi << 1) {
+        let nk = if sum > hi { k_up } else { k };
+        if sum <= lo { k_dn } else { nk }
+    } else {
+        rice_param_cold(sum, n)
+    };
+    st.sum = sum;
+    st.k = new_k as u8;
+    st.k1 = (new_k + 1) as u8;
+    code
+}
+
 /// Code one sample given its prediction and context inputs.
 #[inline(always)]
-fn sample<const LOSSY: bool>(
+fn sample<const LOSSY: bool, const USE_TAB: bool, const FRESH: bool>(
     br: &mut Bits,
     grp: &mut Group,
-    t: &Tables,
+    t: &LineTables,
     interp: i32,
     v1: i32,
     v2: i32,
     flat: i32,
 ) -> u16 {
-    let mut m = 3;
-    if LOSSY {
-        m = if flat <= t.ceil[2] { 2 } else { m };
-        m = if flat <= t.ceil[1] { 1 } else { m };
-        m = if flat <= t.ceil[0] { 0 } else { m };
+    if !LOSSY {
+        let grad = lossless_grad(v1, v2);
+        let code = decode_and_update::<FRESH>(br, grp, grad.unsigned_abs() as usize, t, 3);
+        let r = ((code >> 1) as i32) ^ -((code & 1) as i32);
+        let sg = grad >> 31;
+        let delta = (r ^ sg) - sg;
+        let v = interp.wrapping_add(delta);
+        return if (v as u32) <= t.maxv as u32 { v as u16 } else { wrapped_m(v, t, 3) };
     }
-    let qt = t.sel[m];
-    let grad = FLAT_W[m] * qt.lev(v1) + qt.lev(v2);
-    let idx = FLAT_BASE[m] + (grad.unsigned_abs().min(FLAT_CAP[m])) as usize;
-    let st = &mut grp[idx];
-    let code = br.code(u32::from(st.k), qt.zfast, qt.zmax, qt.rb);
-    let r = ((code >> 1) as i32) ^ -((code & 1) as i32);
-    st.add((code + 1) >> 1);
-    let sg = grad >> 31;
-    let delta = ((r ^ sg) - sg).wrapping_mul(qt.step);
-    let v = interp.wrapping_add(delta);
-    if (v as u32) <= t.maxv as u32 {
-        return v as u16;
+
+    if flat > t.flat_max {
+        let grad = t.main_grad::<USE_TAB>(v1, v2);
+        let code = decode_and_update::<FRESH>(br, grp, grad.unsigned_abs() as usize, t, 3);
+        let r = ((code >> 1) as i32) ^ -((code & 1) as i32);
+        let sg = grad >> 31;
+        let delta = ((r ^ sg) - sg).wrapping_mul(t.main_q.step);
+        let v = interp.wrapping_add(delta);
+        if (v as u32) <= t.maxv as u32 { v as u16 } else { wrapped_m(v, t, 3) }
+    } else {
+        let m = (flat - 5).max(0) as usize;
+        let mi = m as i32;
+        let l1 = i32::from(v1 > mi) - i32::from(v1 < -mi);
+        let l2 = i32::from(v2 > mi) - i32::from(v2 < -mi);
+        let grad = 3 * l1 + l2;
+        let idx = 41 + 5 * m + grad.unsigned_abs() as usize;
+        let code = decode_and_update::<FRESH>(br, grp, idx, t, m);
+        let r = ((code >> 1) as i32) ^ -((code & 1) as i32);
+        let sg = grad >> 31;
+        let delta = ((r ^ sg) - sg).wrapping_mul(2 * mi + 1);
+        let v = interp.wrapping_add(delta);
+        if (v as u32) <= t.maxv as u32 { v as u16 } else { wrapped_m(v, t, m) }
     }
-    wrapped(v, qt, t.maxv)
 }
 
 /// Fold a reconstructed value outside `0..=maxv` back into range (at most one wrap, then clamp).
 #[cold]
 #[inline(never)]
-fn wrapped(v: i32, qt: &Quant, maxv: i32) -> u16 {
+fn wrapped_m(v: i32, t: &LineTables, m: usize) -> u16 {
+    let qt = if m == 3 { &t.main_q } else { &t.flat_q[m] };
     let v = if v < qt.lo {
         v + qt.wrap
     } else if v > qt.hi {
@@ -546,19 +688,45 @@ fn wrapped(v: i32, qt: &Quant, maxv: i32) -> u16 {
     } else {
         v
     };
-    v.clamp(0, maxv) as u16
+    v.clamp(0, t.maxv) as u16
+}
+
+/// The three rows a pass works on for row `j` of a colour region: the two before, and the one being coded.
+#[inline(always)]
+fn rows3_of<const RS: usize, const RS3: usize>(region: &mut [u16], j: usize) -> &mut [u16; RS3] {
+    let r: &mut [u16; RS3] = (&mut region[j * RS..j * RS + RS3]).try_into().unwrap();
+    // Guards: the neighbours of the row's ends are the ends of the row above.
+    r[2 * RS] = r[RS + 1];
+    r[3 * RS - 1] = r[2 * RS - 2];
+    r
+}
+
+#[inline(always)]
+fn even_interp<const RS: usize, const RS3: usize>(r: &[u16; RS3], p: usize) -> u16 {
+    let above = i32::from(r[RS + p]);
+    let above_left = i32::from(r[RS + p - 1]);
+    let above_right = i32::from(r[RS + p + 1]);
+    let two_above = i32::from(r[p]);
+    let (dev_left, dev_two, dev_right) =
+        ((above_left - above).abs(), (two_above - above).abs(), (above_right - above).abs());
+    // Drop the neighbour that deviates most from `above` (ties drop `two_above`); selects, not branches.
+    let drop_left = (dev_left > dev_two) & (dev_left > dev_right);
+    let drop_right = (dev_right > dev_left) & (dev_right > dev_two);
+    let mut dropped = two_above;
+    dropped = if drop_right { above_right } else { dropped };
+    dropped = if drop_left { above_left } else { dropped };
+    ((two_above + above_left + above_right - dropped + 2 * above) >> 2) as u16
 }
 
 /// Prediction and contexts of an even position from the two rows above (storage index `p`).
 #[inline(always)]
-fn even_inputs<const RS: usize>(n1: &[u16; RS], n2: &[u16; RS], p: usize) -> (i32, i32, i32, i32) {
-    let above = i32::from(n1[p]);
-    let above_left = i32::from(n1[p - 1]);
-    let above_right = i32::from(n1[p + 1]);
-    let two_above = i32::from(n2[p]);
+fn even_inputs<const RS: usize, const RS3: usize>(r: &[u16; RS3], p: usize) -> (i32, i32, i32, i32) {
+    let above = i32::from(r[RS + p]);
+    let above_left = i32::from(r[RS + p - 1]);
+    let above_right = i32::from(r[RS + p + 1]);
+    let two_above = i32::from(r[p]);
     let (dev_left, dev_two, dev_right) =
         ((above_left - above).abs(), (two_above - above).abs(), (above_right - above).abs());
-    // Drop the neighbour that deviates most from `above` (ties drop `two_above`); selects, not branches.
     let drop_left = (dev_left > dev_two) & (dev_left > dev_right);
     let drop_right = (dev_right > dev_left) & (dev_right > dev_two);
     let mut dropped = two_above;
@@ -572,104 +740,199 @@ fn even_inputs<const RS: usize>(n1: &[u16; RS], n2: &[u16; RS], p: usize) -> (i3
     )
 }
 
-/// Prediction and contexts of an odd position; `w` is the row being coded.
+/// Decode an odd position from the row above and its neighbours in the row being coded.
 #[inline(always)]
-fn odd_inputs<const RS: usize>(n1: &[u16; RS], w: &[u16; RS], p: usize) -> (i32, i32, i32, i32) {
-    let above = i32::from(n1[p]);
-    let above_left = i32::from(n1[p - 1]);
-    let above_right = i32::from(n1[p + 1]);
-    let left = i32::from(w[p - 1]);
-    let right = i32::from(w[p + 1]);
+fn odd_step<const LOSSY: bool, const USE_TAB: bool, const FRESH: bool, const RS: usize, const RS3: usize>(
+    br: &mut Bits,
+    grp: &mut Group,
+    t: &LineTables,
+    r: &mut [u16; RS3],
+    s: usize,
+) {
+    let p = 2 * s - 6;
+    let above = i32::from(r[RS + p]);
+    let above_left = i32::from(r[RS + p - 1]);
+    let above_right = i32::from(r[RS + p + 1]);
+    let left = i32::from(r[2 * RS + p - 1]);
+    let right = i32::from(r[2 * RS + p + 1]);
     let (x, y) = (above - above_left, above - above_right);
     // `above` is a strict local extremum of its row neighbourhood when x and y are non-zero with equal signs.
     let ext = ((x ^ y) >= 0) & (x != 0) & (y != 0);
     let interp = if ext { (left + right + 2 * above) >> 2 } else { (left + right) >> 1 };
-    (interp, x, above_left - left, x.abs() + (above_left - left).abs())
+    let v2 = above_left - left;
+    let flat = if LOSSY { x.abs() + v2.abs() } else { 0 };
+    r[2 * RS + p] = sample::<LOSSY, USE_TAB, FRESH>(br, grp, t, interp, x, v2, flat);
 }
 
 /// Skip rules of X-Trans even positions.
 const KEEP: u8 = 0;
 const SKIP_ALL: u8 = 1;
-const SKIP_EVEN_STEP: u8 = 2; // i % 4 == 0
-const SKIP_ODD_STEP: u8 = 3; // i % 4 == 2
+const SKIP_EVEN_STEP: u8 = 2;
+const SKIP_ODD_STEP: u8 = 3;
 
-/// Rows of one colour that a pass works on: the two before, and the one being coded.
-struct Rows<'r, const RS: usize> {
-    n2: &'r [u16; RS],
-    n1: &'r [u16; RS],
-    cur: &'r mut [u16; RS],
-}
-
-/// Hand out the neighbours and the writable row for row `j` of a colour region.
-fn rows_of<const RS: usize>(region: &mut [u16], j: usize) -> Rows<'_, RS> {
-    let (head, tail) = region.split_at_mut((j + 2) * RS);
-    let cur: &mut [u16; RS] = (&mut tail[..RS]).try_into().unwrap();
-    let n2: &[u16; RS] = (&head[j * RS..(j + 1) * RS]).try_into().unwrap();
-    let n1: &[u16; RS] = (&head[(j + 1) * RS..]).try_into().unwrap();
-    // Guards: the neighbours of the row's ends are the ends of the row above.
-    cur[0] = n1[1];
-    cur[RS - 1] = n1[RS - 2];
-    Rows { n2, n1, cur }
+#[inline(always)]
+fn fill_even_skipped<const SKIP: u8, const RS: usize, const RS3: usize>(r: &mut [u16; RS3]) {
+    let half = RS / 2 - 1;
+    match SKIP {
+        SKIP_ALL => {
+            for s in 0..half {
+                let p = 2 * s + 1;
+                r[2 * RS + p] = even_interp::<RS, RS3>(r, p);
+            }
+        }
+        SKIP_EVEN_STEP => {
+            let mut s = 0;
+            while s < half {
+                let p = 2 * s + 1;
+                r[2 * RS + p] = even_interp::<RS, RS3>(r, p);
+                s += 2;
+            }
+        }
+        SKIP_ODD_STEP => {
+            let mut s = 1;
+            while s < half {
+                let p = 2 * s + 1;
+                r[2 * RS + p] = even_interp::<RS, RS3>(r, p);
+                s += 2;
+            }
+        }
+        _ => {}
+    }
 }
 
 #[inline(always)]
-fn even_step<const LOSSY: bool, const SKIP: u8, const RS: usize>(
+fn even_coded<const LOSSY: bool, const USE_TAB: bool, const FRESH: bool, const RS: usize, const RS3: usize>(
     br: &mut Bits,
     grp: &mut Group,
-    t: &Tables,
-    row: &mut Rows<RS>,
+    t: &LineTables,
+    r: &mut [u16; RS3],
     s: usize,
 ) {
     let p = 2 * s + 1;
-    let (interp, v1, v2, flat) = even_inputs(row.n1, row.n2, p);
-    let skip = match SKIP {
-        KEEP => false,
-        SKIP_ALL => true,
-        SKIP_EVEN_STEP => s & 1 == 0,
-        _ => s & 1 == 1,
-    };
-    row.cur[p] = if skip { interp as u16 } else { sample::<LOSSY>(br, grp, t, interp, v1, v2, flat) };
+    let (interp, v1, v2, flat) = even_inputs::<RS, RS3>(r, p);
+    r[2 * RS + p] = sample::<LOSSY, USE_TAB, FRESH>(br, grp, t, interp, v1, v2, flat);
 }
 
 #[inline(always)]
-fn odd_step<const LOSSY: bool, const RS: usize>(
+const fn is_coded(skip: u8, is_odd_s: bool) -> bool {
+    match skip {
+        KEEP => true,
+        SKIP_ALL => false,
+        SKIP_EVEN_STEP => is_odd_s,
+        _ => !is_odd_s,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn step_one<
+    const LOSSY: bool,
+    const USE_TAB: bool,
+    const CA: bool,
+    const CB: bool,
+    const RS: usize,
+    const RS3: usize,
+>(
     br: &mut Bits,
-    grp: &mut Group,
-    t: &Tables,
-    row: &mut Rows<RS>,
+    ge: &mut Group,
+    go: &mut Group,
+    t: &LineTables,
+    a: &mut [u16; RS3],
+    b: &mut [u16; RS3],
     s: usize,
 ) {
-    let p = 2 * s - 6;
-    let (interp, v1, v2, flat) = odd_inputs(row.n1, row.cur, p);
-    row.cur[p] = sample::<LOSSY>(br, grp, t, interp, v1, v2, flat);
+    br.refill();
+    if CA && CB {
+        even_coded::<LOSSY, USE_TAB, true, RS, RS3>(br, ge, t, a, s);
+        even_coded::<LOSSY, USE_TAB, false, RS, RS3>(br, ge, t, b, s);
+        br.refill();
+        odd_step::<LOSSY, USE_TAB, true, RS, RS3>(br, go, t, a, s);
+        odd_step::<LOSSY, USE_TAB, false, RS, RS3>(br, go, t, b, s);
+    } else if CA {
+        even_coded::<LOSSY, USE_TAB, true, RS, RS3>(br, ge, t, a, s);
+        odd_step::<LOSSY, USE_TAB, false, RS, RS3>(br, go, t, a, s);
+        odd_step::<LOSSY, USE_TAB, false, RS, RS3>(br, go, t, b, s);
+    } else if CB {
+        even_coded::<LOSSY, USE_TAB, true, RS, RS3>(br, ge, t, b, s);
+        odd_step::<LOSSY, USE_TAB, false, RS, RS3>(br, go, t, a, s);
+        odd_step::<LOSSY, USE_TAB, false, RS, RS3>(br, go, t, b, s);
+    } else {
+        odd_step::<LOSSY, USE_TAB, true, RS, RS3>(br, go, t, a, s);
+        odd_step::<LOSSY, USE_TAB, false, RS, RS3>(br, go, t, b, s);
+    }
 }
 
 /// One pass: rows `a` then `b` at every position, odd positions trailing the even ones by 4 steps.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn pass<const LOSSY: bool, const SA: u8, const SB: u8, const RS: usize>(
-    br: &mut Bits,
+#[inline(never)]
+fn pass<const LOSSY: bool, const USE_TAB: bool, const SA: u8, const SB: u8, const RS: usize, const RS3: usize>(
+    br_io: &mut Bits,
     ge: &mut Group,
     go: &mut Group,
-    t: &Tables,
-    a: &mut Rows<RS>,
-    b: &mut Rows<RS>,
+    t: &LineTables,
+    a: &mut [u16; RS3],
+    b: &mut [u16; RS3],
 ) {
+    fill_even_skipped::<SA, RS, RS3>(a);
+    fill_even_skipped::<SB, RS, RS3>(b);
+
+    let mut br = *br_io;
     let half = RS / 2 - 1;
-    for s in 0..4 {
-        even_step::<LOSSY, SA, RS>(br, ge, t, a, s);
-        even_step::<LOSSY, SB, RS>(br, ge, t, b, s);
+    let mut s = 0usize;
+    while s < 4 {
+        br.refill();
+        if is_coded(SA, false) {
+            even_coded::<LOSSY, USE_TAB, true, RS, RS3>(&mut br, ge, t, a, s);
+            if is_coded(SB, false) {
+                even_coded::<LOSSY, USE_TAB, false, RS, RS3>(&mut br, ge, t, b, s);
+            }
+        } else if is_coded(SB, false) {
+            even_coded::<LOSSY, USE_TAB, true, RS, RS3>(&mut br, ge, t, b, s);
+        }
+        br.refill();
+        if is_coded(SA, true) {
+            even_coded::<LOSSY, USE_TAB, true, RS, RS3>(&mut br, ge, t, a, s + 1);
+            if is_coded(SB, true) {
+                even_coded::<LOSSY, USE_TAB, false, RS, RS3>(&mut br, ge, t, b, s + 1);
+            }
+        } else if is_coded(SB, true) {
+            even_coded::<LOSSY, USE_TAB, true, RS, RS3>(&mut br, ge, t, b, s + 1);
+        }
+        s += 2;
     }
-    for s in 4..half {
-        even_step::<LOSSY, SA, RS>(br, ge, t, a, s);
-        even_step::<LOSSY, SB, RS>(br, ge, t, b, s);
-        odd_step::<LOSSY, RS>(br, go, t, a, s);
-        odd_step::<LOSSY, RS>(br, go, t, b, s);
+    if SA <= SKIP_ALL && SB <= SKIP_ALL {
+        for s in 4..half {
+            match (SA == KEEP, SB == KEEP) {
+                (true, true) => step_one::<LOSSY, USE_TAB, true, true, RS, RS3>(&mut br, ge, go, t, a, b, s),
+                (true, false) => step_one::<LOSSY, USE_TAB, true, false, RS, RS3>(&mut br, ge, go, t, a, b, s),
+                (false, true) => step_one::<LOSSY, USE_TAB, false, true, RS, RS3>(&mut br, ge, go, t, a, b, s),
+                (false, false) => step_one::<LOSSY, USE_TAB, false, false, RS, RS3>(&mut br, ge, go, t, a, b, s),
+            }
+        }
+    } else {
+        let mut s = 4usize;
+        while s < half {
+            match (is_coded(SA, false), is_coded(SB, false)) {
+                (true, true) => step_one::<LOSSY, USE_TAB, true, true, RS, RS3>(&mut br, ge, go, t, a, b, s),
+                (true, false) => step_one::<LOSSY, USE_TAB, true, false, RS, RS3>(&mut br, ge, go, t, a, b, s),
+                (false, true) => step_one::<LOSSY, USE_TAB, false, true, RS, RS3>(&mut br, ge, go, t, a, b, s),
+                (false, false) => step_one::<LOSSY, USE_TAB, false, false, RS, RS3>(&mut br, ge, go, t, a, b, s),
+            }
+            match (is_coded(SA, true), is_coded(SB, true)) {
+                (true, true) => step_one::<LOSSY, USE_TAB, true, true, RS, RS3>(&mut br, ge, go, t, a, b, s + 1),
+                (true, false) => step_one::<LOSSY, USE_TAB, true, false, RS, RS3>(&mut br, ge, go, t, a, b, s + 1),
+                (false, true) => step_one::<LOSSY, USE_TAB, false, true, RS, RS3>(&mut br, ge, go, t, a, b, s + 1),
+                (false, false) => step_one::<LOSSY, USE_TAB, false, false, RS, RS3>(&mut br, ge, go, t, a, b, s + 1),
+            }
+            s += 2;
+        }
     }
     for s in half..half + 4 {
-        odd_step::<LOSSY, RS>(br, go, t, a, s);
-        odd_step::<LOSSY, RS>(br, go, t, b, s);
+        br.refill();
+        odd_step::<LOSSY, USE_TAB, true, RS, RS3>(&mut br, go, t, a, s);
+        odd_step::<LOSSY, USE_TAB, false, RS, RS3>(&mut br, go, t, b, s);
     }
+    *br_io = br;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -688,15 +951,15 @@ impl Stripe<'_> {
     /// Decode the first `need` lines, writing the rows `row0..` of the tile; false if the data ran out.
     fn run(&self, need: usize, row0: usize, map: &GatherMap, tile: &mut par::TileMut<u16>) -> bool {
         match (self.hdr.xtrans, !self.hdr.lossless) {
-            (false, false) => self.run_as::<false, false, 386>(need, row0, map, tile),
-            (false, true) => self.run_as::<false, true, 386>(need, row0, map, tile),
-            (true, false) => self.run_as::<true, false, 514>(need, row0, map, tile),
-            (true, true) => self.run_as::<true, true, 514>(need, row0, map, tile),
+            (false, false) => self.run_as::<false, false, 386, 1158>(need, row0, map, tile),
+            (false, true) => self.run_as::<false, true, 386, 1158>(need, row0, map, tile),
+            (true, false) => self.run_as::<true, false, 514, 1542>(need, row0, map, tile),
+            (true, true) => self.run_as::<true, true, 514, 1542>(need, row0, map, tile),
         }
     }
 
     /// Picks the build of the decoding loop that suits the CPU.
-    fn run_as<const XT: bool, const LOSSY: bool, const RS: usize>(
+    fn run_as<const XT: bool, const LOSSY: bool, const RS: usize, const RS3: usize>(
         &self,
         need: usize,
         row0: usize,
@@ -709,26 +972,26 @@ impl Stripe<'_> {
             && std::arch::is_x86_feature_detected!("lzcnt")
         {
             // SAFETY: the CPU features the function is compiled for were just detected.
-            return unsafe { self.run_bmi::<XT, LOSSY, RS>(need, row0, map, tile) };
+            return unsafe { self.run_bmi::<XT, LOSSY, RS, RS3>(need, row0, map, tile) };
         }
-        self.run_body::<XT, LOSSY, RS>(need, row0, map, tile)
+        self.run_body::<XT, LOSSY, RS, RS3>(need, row0, map, tile)
     }
 
     /// The decoding loop compiled with single-instruction variable shifts and leading-zero count.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "bmi1,bmi2,lzcnt")]
-    unsafe fn run_bmi<const XT: bool, const LOSSY: bool, const RS: usize>(
+    unsafe fn run_bmi<const XT: bool, const LOSSY: bool, const RS: usize, const RS3: usize>(
         &self,
         need: usize,
         row0: usize,
         map: &GatherMap,
         tile: &mut par::TileMut<u16>,
     ) -> bool {
-        self.run_body::<XT, LOSSY, RS>(need, row0, map, tile)
+        self.run_body::<XT, LOSSY, RS, RS3>(need, row0, map, tile)
     }
 
     #[inline(always)]
-    fn run_body<const XT: bool, const LOSSY: bool, const RS: usize>(
+    fn run_body<const XT: bool, const LOSSY: bool, const RS: usize, const RS3: usize>(
         &self,
         need: usize,
         row0: usize,
@@ -743,39 +1006,26 @@ impl Stripe<'_> {
         let skip_x = tile.skip_x as usize;
 
         let flat_q = [Quant::new(0, bits), Quant::new(1, bits), Quant::new(2, bits)];
-        // Main tables for every base used by the lines to decode.
-        let mut cache: Vec<Option<Quant>> = Vec::new();
         let qline = |line: usize| usize::from(self.q.and_then(|t| t.get(line).copied()).unwrap_or(0));
-        if LOSSY {
-            cache.resize_with(256, || None);
-            for line in 0..need {
-                let q = qline(line);
-                if cache[q].is_none() {
-                    cache[q] = Some(Quant::new(q as u32, bits));
-                }
-            }
-        }
+
         let mut br = Bits::new(self.data);
-        let mut groups: Groups = [[[Stat::fresh(2); MAIN_CTX + 15]; 3]; 2];
-        let mut arena = vec![0u16; (SLOTS_R + SLOTS_G + SLOTS_B) * rs];
-        let init_main = |g: &mut Group, d0: u32| {
-            for s in &mut g[..MAIN_CTX] {
-                *s = Stat::fresh(d0);
-            }
-        };
-        for g in groups.iter_mut().flatten() {
-            init_main(g, flat_q[0].d0);
-            if LOSSY {
+        let mut groups: Groups = [[[Stat::fresh(flat_q[0].d0); GROUP_LEN]; 3]; 2];
+        let mut arena = vec![0u16; TOTAL_SLOTS * rs];
+
+        if LOSSY {
+            for g in groups.iter_mut().flatten() {
                 for (m, fq) in flat_q.iter().enumerate() {
-                    for s in &mut g[FLAT_BASE[m]..FLAT_BASE[m] + 5] {
-                        *s = Stat::fresh(fq.d0);
-                    }
+                    let b = 41 + 5 * m;
+                    g[b..b + 5].fill(Stat::fresh(fq.d0));
                 }
             }
         }
 
         let mut prev_q = usize::MAX;
-        let mut main_ref: &Quant = &flat_q[0];
+        let mut main_q = flat_q[0];
+        let mut use_tab = false;
+        let mut lev1_ref: &[i8; STATIC_LOSSY_LEN] = &STATIC_LOSSY_LEV1[0];
+        let mut lev9_ref: &[i8; STATIC_LOSSY_LEN] = &STATIC_LOSSY_LEV9[0];
         for line in 0..need {
             // A stripe is the full image height: look for a cancel every few lines (6 rows each).
             if line % 8 == 0 && flashraw_core::cancel::is_cancelled() {
@@ -784,28 +1034,39 @@ impl Stripe<'_> {
             if LOSSY {
                 let q = qline(line);
                 if prev_q != q {
-                    let e = cache[q].as_ref().unwrap();
-                    main_ref = e;
+                    main_q = Quant::new(q as u32, bits);
+                    use_tab = q <= STATIC_LOSSY_MAX_Q;
+                    if use_tab {
+                        lev1_ref = &STATIC_LOSSY_LEV1[q];
+                        lev9_ref = &STATIC_LOSSY_LEV9[q];
+                    }
+                    let s0 = Stat::fresh(main_q.d0);
                     for g in groups.iter_mut().flatten() {
-                        init_main(g, e.d0);
+                        g[..MAIN_CTX].fill(s0);
                     }
                     prev_q = q;
                 }
             }
-            let tabs = Tables {
-                sel: [&flat_q[0], &flat_q[1], &flat_q[2], main_ref],
-                ceil: if LOSSY {
-                    let q = main_ref.q;
-                    [if q >= 1 { 5 } else { -1 }, if q >= 2 { 6 } else { -1 }, if q >= 3 { 7 } else { -1 }]
-                } else {
-                    [-1; 3]
-                },
+            let tabs = LineTables {
+                main_q,
+                flat_q,
+                zfast_min: flat_q[0].zfast,
+                flat_max: if LOSSY && main_q.q > 0 { 4 + main_q.q.min(3) } else { -1 },
                 maxv,
+                lev1: lev1_ref,
+                lev9: lev9_ref,
             };
-            code_line::<XT, LOSSY, RS>(&mut br, &mut groups, &mut arena, &tabs);
+            if !LOSSY || main_q.q == 0 {
+                code_line::<XT, false, false, RS, RS3>(&mut br, &mut groups, &mut arena, &tabs);
+            } else if use_tab {
+                code_line::<XT, true, true, RS, RS3>(&mut br, &mut groups, &mut arena, &tabs);
+            } else {
+                code_line::<XT, true, false, RS, RS3>(&mut br, &mut groups, &mut arena, &tabs);
+            }
             if br.lost || br.consumed() > limit {
                 return false;
             }
+            let step = if XT { 4 } else { 3 };
             // Gather the six image rows of this line.
             for r in 0..6 {
                 let y = line * 6 + r;
@@ -813,19 +1074,19 @@ impl Stripe<'_> {
                     continue;
                 }
                 let dst = tile.row(y - row0);
-                if skip_x == 0 {
+                if skip_x == 0 && width % 6 == 0 {
                     // Whole stripe: each column phase reads one colour row at a fixed stride.
-                    for (c, &first) in map.phase[r].iter().enumerate() {
-                        let src = &arena[first..];
-                        for (g, o) in dst.iter_mut().skip(c).step_by(6).enumerate() {
-                            *o = src[map.step * g];
+                    let rows = map.phase[r].map(|first| &arena[first..]);
+                    for (group, six) in dst.chunks_exact_mut(6).enumerate() {
+                        for (out, row) in six.iter_mut().zip(rows) {
+                            *out = row[group * step];
                         }
                     }
-                } else {
-                    let src = &map.at[r * STRIPE_W as usize + skip_x..r * STRIPE_W as usize + skip_x + width];
-                    for (o, &i) in dst.iter_mut().zip(src) {
-                        *o = arena[usize::from(i)];
-                    }
+                    continue;
+                }
+                let src = &map.at[r * STRIPE_W as usize + skip_x..r * STRIPE_W as usize + skip_x + width];
+                for (o, &i) in dst.iter_mut().zip(src) {
+                    *o = arena[usize::from(i)];
                 }
             }
             // Carry the last two rows of each colour to the front.
@@ -841,11 +1102,11 @@ impl Stripe<'_> {
 
 /// The six passes of one line.
 #[inline(always)]
-fn code_line<const XT: bool, const LOSSY: bool, const RS: usize>(
+fn code_line<const XT: bool, const LOSSY: bool, const USE_TAB: bool, const RS: usize, const RS3: usize>(
     br: &mut Bits,
     groups: &mut Groups,
     arena: &mut [u16],
-    t: &Tables,
+    t: &LineTables,
 ) {
     let rs = RS;
     let (reg_r, rest) = arena.split_at_mut(SLOTS_R * rs);
@@ -854,21 +1115,21 @@ fn code_line<const XT: bool, const LOSSY: bool, const RS: usize>(
 
     macro_rules! one {
         ($g:expr, $sa:expr, $sb:expr, $a:expr, $b:expr) => {{
-            let (mut a, mut b) = ($a, $b);
+            let (a, b) = ($a, $b);
             let (ge, go) = (&mut ge[$g], &mut go[$g]);
             if XT {
-                pass::<LOSSY, $sa, $sb, RS>(br, ge, go, t, &mut a, &mut b);
+                pass::<LOSSY, USE_TAB, $sa, $sb, RS, RS3>(br, ge, go, t, a, b);
             } else {
-                pass::<LOSSY, KEEP, KEEP, RS>(br, ge, go, t, &mut a, &mut b);
+                pass::<LOSSY, USE_TAB, KEEP, KEEP, RS, RS3>(br, ge, go, t, a, b);
             }
         }};
     }
-    one!(0, SKIP_ALL, KEEP, rows_of::<RS>(reg_r, 0), rows_of::<RS>(reg_g, 0));
-    one!(1, KEEP, SKIP_ALL, rows_of::<RS>(reg_g, 1), rows_of::<RS>(reg_b, 0));
-    one!(2, SKIP_EVEN_STEP, SKIP_ALL, rows_of::<RS>(reg_r, 1), rows_of::<RS>(reg_g, 2));
-    one!(0, KEEP, SKIP_ODD_STEP, rows_of::<RS>(reg_g, 3), rows_of::<RS>(reg_b, 1));
-    one!(1, SKIP_ODD_STEP, KEEP, rows_of::<RS>(reg_r, 2), rows_of::<RS>(reg_g, 4));
-    one!(2, SKIP_ALL, SKIP_EVEN_STEP, rows_of::<RS>(reg_g, 5), rows_of::<RS>(reg_b, 2));
+    one!(0, SKIP_ALL, KEEP, rows3_of::<RS, RS3>(reg_r, 0), rows3_of::<RS, RS3>(reg_g, 0));
+    one!(1, KEEP, SKIP_ALL, rows3_of::<RS, RS3>(reg_g, 1), rows3_of::<RS, RS3>(reg_b, 0));
+    one!(2, SKIP_EVEN_STEP, SKIP_ALL, rows3_of::<RS, RS3>(reg_r, 1), rows3_of::<RS, RS3>(reg_g, 2));
+    one!(0, KEEP, SKIP_ODD_STEP, rows3_of::<RS, RS3>(reg_g, 3), rows3_of::<RS, RS3>(reg_b, 1));
+    one!(1, SKIP_ODD_STEP, KEEP, rows3_of::<RS, RS3>(reg_r, 2), rows3_of::<RS, RS3>(reg_g, 4));
+    one!(2, SKIP_ALL, SKIP_EVEN_STEP, rows3_of::<RS, RS3>(reg_g, 5), rows3_of::<RS, RS3>(reg_b, 2));
 }
 
 #[cfg(test)]
@@ -937,7 +1198,7 @@ mod tests {
         let mut d = header_bytes();
         d.extend_from_slice(&5u32.to_be_bytes());
         d.extend_from_slice(&100u32.to_be_bytes());
-        d.extend_from_slice(&[0; 8]); // table padding up to 16
+        d.extend_from_slice(&[0; 8]);
         d.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         let f = FujiCompressed::new(&d).unwrap();
         assert_eq!(f.block_ranges(&d), vec![(32, 5), (37, 3)]);
@@ -959,12 +1220,12 @@ mod tests {
         let mut h = header_bytes();
         h[2] = 0;
         let mut d = h.clone();
-        d.extend_from_slice(&[0; 8]); // sizes
-        d.extend_from_slice(&[0; 8]); // pad to 16
-        d.extend_from_slice(&[3; 16]); // table of stripe 0 (2 lines, padded to 16)
+        d.extend_from_slice(&[0; 8]);
+        d.extend_from_slice(&[0; 8]);
+        d.extend_from_slice(&[3; 16]);
         let e = FujiCompressed::new(&d).err().unwrap();
         assert!(e.to_string().contains("truncated Fuji lossy quantisation table"));
-        d.extend_from_slice(&[4; 2]); // table of stripe 1 (2 bytes are enough)
+        d.extend_from_slice(&[4; 2]);
         let f = FujiCompressed::new(&d).unwrap();
         assert_eq!(f.qbase, vec![&[3u8, 3][..], &[4u8, 4][..]]);
         // Entropy data would start after both padded tables, i.e. past the end.
@@ -1049,14 +1310,33 @@ mod tests {
 
     #[test]
     fn statistics_halve_at_64() {
-        let mut s = Stat::fresh(256);
+        let mut g: Group = [Stat::fresh(256); GROUP_LEN];
+        let q0 = Quant::new(0, 14);
+        let tabs = LineTables {
+            main_q: q0,
+            flat_q: [q0, Quant::new(1, 14), Quant::new(2, 14)],
+            zfast_min: q0.zfast,
+            flat_max: -1,
+            maxv: 16383,
+            lev1: &STATIC_LOSSY_LEV1[0],
+            lev9: &STATIC_LOSSY_LEV9[0],
+        };
+        let data = bits_of(&b"1".repeat(64));
+        let mut br = Bits::new(&data);
         for _ in 0..63 {
-            s.add(10);
+            let old_sum = g[0].sum;
+            let old_n = u32::from(g[0].n);
+            let halve = u32::from(old_n == 64);
+            let n = (old_n >> halve) + 1;
+            let sum = old_sum.wrapping_add(10) >> halve;
+            let k = rice_param(sum, n) as u8;
+            g[0] = Stat { sum, n: n as u8, k, k1: k + 1, _pad: 0 };
         }
-        assert_eq!((s.sum, s.n), (256 + 630, 64));
-        s.add(4);
-        assert_eq!((s.sum, s.n), ((256 + 630 + 4) >> 1, 33));
-        assert_eq!(u32::from(s.k), rice_param(s.sum, 33));
+        assert_eq!((g[0].sum, g[0].n), (256 + 630, 64));
+        br.refill();
+        let _ = decode_and_update::<true>(&mut br, &mut g, 0, &tabs, 3);
+        assert_eq!(g[0].n, 33);
+        assert_eq!(u32::from(g[0].k), rice_param(g[0].sum, 33));
     }
 
     fn bits_of(bits: &[u8]) -> Vec<u8> {
@@ -1076,7 +1356,7 @@ mod tests {
         let data = bits_of(b"000110100101");
         let mut br = Bits::new(&data);
         assert_eq!(br.code(8, 41, 41, 14), 933);
-        assert_eq!(933 >> 1, 466); // odd code: r = -(466) - 1 = -467
+        assert_eq!(933 >> 1, 466);
         // Escape: 41 zeros, a one, then 14 raw bits -> value + 1.
         let mut s = "0".repeat(41);
         s.push('1');
